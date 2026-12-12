@@ -1,12 +1,11 @@
-"""Verify the documented conversion commands using generated image fixtures."""
+"""Verify the single-file converter using generated image fixtures."""
 
 from base64 import b64decode, b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import quote, unquote
-import json
+from urllib.parse import quote
 import re
-import shlex
+import sys
 import subprocess
 
 PNG = b64decode(
@@ -16,45 +15,20 @@ TITLE = "笔记入库验收"
 SKILL = Path(__file__).resolve().parents[1] / "skills/obsidian-note-ingest/SKILL.md"
 
 
-def pandoc_args(source, input_format):
-    blocks = re.findall(r"```sh\n(pandoc [\s\S]*?)\n```", SKILL.read_text(encoding="utf-8"))
-    command = next(shlex.split(block.replace("\\\n", " ")) for block in blocks
-                   if f"--from={input_format}" in block)
-    return [
-        arg.replace("$source_file", str(source)).replace("$source_dir", str(source.parent))
-        for arg in command
-    ]
-
-
-def nodes(value, kind):
-    if isinstance(value, dict):
-        if value.get("t") == kind:
-            yield value["c"]
-        for child in value.values():
-            yield from nodes(child, kind)
-    elif isinstance(value, list):
-        for child in value:
-            yield from nodes(child, kind)
-
-
 def check_conversion(source, input_format, expected_images, output):
     output.mkdir()
-    subprocess.run(pandoc_args(source, input_format), cwd=output, check=True)
-    ast = json.loads(subprocess.check_output(
-        ["pandoc", "--from=markdown", "--to=json", "note.md"], cwd=output,
-    ))
-    headings = list(nodes(ast, "Header"))
-    if len(headings) != 1 or headings[0][2] != [{"t": "Str", "c": TITLE}]:
-        raise ValueError(f"{input_format}: converted heading is missing or changed")
-
-    image_links = [node[2][0] for node in nodes(ast, "Image")]
-    if len(image_links) != expected_images:
-        raise ValueError(f"{input_format}: expected {expected_images} images, found {image_links}")
-    for link in image_links:
-        target = output / unquote(link)
-        if not target.is_file() or target.read_bytes() != PNG:
-            raise ValueError(f"{input_format}: invalid image link {link}")
-    print(f"{input_format}: heading and {expected_images} local image links verified")
+    note = output / "笔记.md"
+    converter = SKILL.parent / "scripts/convert.py"
+    subprocess.run([sys.executable, str(converter), str(source), str(note)], check=True)
+    if list(output.iterdir()) != [note]:
+        raise ValueError("Unexpected sidecar file")
+    text = note.read_text(encoding="utf-8")
+    if TITLE not in text:
+        raise ValueError("Missing heading")
+    images = re.findall(r'src="data:image/png;base64,([^"]+)"', text)
+    if len(images) != expected_images or any(b64decode(data, validate=True) != PNG for data in images):
+        raise ValueError(f"{input_format}: embedded images differ from the source")
+    print(f"{input_format}: standalone Markdown verified")
 
 
 def main():
